@@ -19,6 +19,7 @@ import io.ktor.server.testing.testApplication
 import io.ktor.websocket.Frame
 import io.ktor.websocket.readBytes
 import io.ktor.websocket.readText
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -430,9 +431,26 @@ class ChannelRelayTest {
     fun `empty channels are reaped`() = testApplication {
         application { pttModule(config) }
         val client = pttClient()
-        client.webSocket("/channel/50?v=1") { expect<Welcome>() }
-        val body = client.get("/health").bodyAsText()
-        assertTrue(body.contains("\"channels\":0"), "channel should be reaped: $body")
+        client.webSocket("/channel/50?v=1") {
+            expect<Welcome>()
+            val body = client.get("/health").bodyAsText()
+            assertTrue(body.contains("\"channels\":1"), "channel should exist before disconnect: $body")
+            assertTrue(body.contains("\"sessions\":1"), "session should exist before disconnect: $body")
+        }
+
+        // Closing the client socket does not synchronously await the server route's
+        // finally block. Poll the actual health endpoint until the registry is empty,
+        // with a hard deadline so a genuine leaked channel/session still fails the test.
+        var body = ""
+        val reaped = withTimeoutOrNull(5_000) {
+            body = client.get("/health").bodyAsText()
+            while (!body.contains("\"channels\":0") || !body.contains("\"sessions\":0")) {
+                delay(50)
+                body = client.get("/health").bodyAsText()
+            }
+            true
+        } ?: false
+        assertTrue(reaped, "channel and session should be reaped within 5 seconds: $body")
     }
 
     @Test

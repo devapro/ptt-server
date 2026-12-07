@@ -19,6 +19,13 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
+import io.ktor.server.routing.put
+import io.ktor.server.request.receiveText
+import io.ktor.server.response.header
+import com.github.devapro.pttdroid.server.protocol.ProtocolJson
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import io.ktor.server.websocket.webSocket
 import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
@@ -39,6 +46,38 @@ private const val MAX_NAME_LENGTH = 32
 private const val DEFAULT_NAME = "Anon"
 
 fun Route.channelRoutes(config: ServerConfig, registry: ChannelRegistry) {
+    val directory = ChannelDirectory(config, registry)
+
+    get("/api/channels") {
+        call.response.header("Cache-Control", "no-store")
+        if (!config.requiresAuth || !secretEquals(call.request.headers[TOKEN_HEADER].orEmpty(), config.accessToken)) {
+            call.respond(HttpStatusCode.Unauthorized); return@get
+        }
+        call.respond(directory.catalog())
+    }
+    get("/api/channels/admin") {
+        call.response.header("Cache-Control", "no-store")
+        if (!config.requiresAuth || !secretEquals(call.request.headers[TOKEN_HEADER].orEmpty(), config.accessToken) ||
+            !directory.adminAllowed(call.request.headers["X-PTT-Admin"].orEmpty())) {
+            call.respond(HttpStatusCode.Forbidden); return@get
+        }
+        call.respond(directory.catalog())
+    }
+    put("/api/channels") {
+        call.response.header("Cache-Control", "no-store")
+        if (!config.requiresAuth || !secretEquals(call.request.headers[TOKEN_HEADER].orEmpty(), config.accessToken) ||
+            !directory.adminAllowed(call.request.headers["X-PTT-Admin"].orEmpty())) {
+            call.respond(HttpStatusCode.Forbidden); return@put
+        }
+        val result = try {
+            val body = call.receiveText()
+            require(body.length <= 65536)
+            directory.update(ProtocolJson.decodeFromString<ChannelUpdate>(body))
+        } catch (_: IllegalArgumentException) {
+            call.respond(HttpStatusCode.BadRequest); return@put
+        }
+        if (result == null) call.respond(HttpStatusCode.Conflict) else call.respond(result)
+    }
 
     get("/health") {
         val channels = registry.snapshot()
@@ -90,6 +129,7 @@ fun Route.channelRoutes(config: ServerConfig, registry: ChannelRegistry) {
                 ?.take(MAX_NAME_LENGTH)
                 ?: DEFAULT_NAME,
             queueCapacity = config.outboundQueueSize,
+            onRevoked = { coroutineContext[Job]?.cancel() },
         )
 
         // One writer coroutine per session. Nothing else ever touches this socket's outgoing
@@ -108,7 +148,21 @@ fun Route.channelRoutes(config: ServerConfig, registry: ChannelRegistry) {
             }
         }
 
-        val channel = registry.tryJoinChannel(channelId, session, config.maxSessionsPerChannel)
+        var admitted: com.github.devapro.pttdroid.server.domain.PttChannel? = null
+        val denied = directory.admit(channelId, call.request.headers["X-PTT-Channel-Pin"]) {
+            admitted = registry.tryJoinChannel(channelId, session, config.maxSessionsPerChannel)
+        }
+        if (denied != null) {
+            session.closeQueue()
+            writer.cancel()
+            rejectHandshake(denied, when (denied) {
+                "channel_disabled" -> "Channel disabled"
+                "channel_pin_rate_limited" -> "Too many PIN attempts; try again in 60 seconds"
+                else -> "Channel PIN required or invalid"
+            })
+            return@webSocket
+        }
+        val channel = admitted
         if (channel == null) {
             session.closeQueue()
             writer.cancel()
@@ -142,9 +196,11 @@ fun Route.channelRoutes(config: ServerConfig, registry: ChannelRegistry) {
         } catch (e: Exception) {
             log.warn("Session {} on channel {} failed: {}", session.id, channelId, e.toString(), e)
         } finally {
-            registry.leaveChannel(channelId, session.id)
-            session.closeQueue()
-            writer.cancel()
+            withContext(NonCancellable) {
+                registry.leaveChannel(channelId, session.id)
+                session.closeQueue()
+                writer.cancel()
+            }
             log.info(
                 "Session {} ({}) left channel {} — dropped {} frame(s)",
                 session.id, session.name, channelId, session.dropped,

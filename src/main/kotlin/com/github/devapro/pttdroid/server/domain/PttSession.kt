@@ -20,6 +20,7 @@ class PttSession(
     val id: String,
     val name: String,
     queueCapacity: Int,
+    private val onRevoked: () -> Unit = {},
 ) {
     private val outbound = Channel<Frame>(
         capacity = queueCapacity,
@@ -56,6 +57,8 @@ class PttSession(
         if (nowMs - previous < ERROR_INTERVAL_MS) return false
         return lastErrorAtMs.compareAndSet(previous, nowMs)
     }
+
+    fun revoke() { outbound.cancel(); onRevoked() }
 
     fun closeQueue() {
         outbound.close()
