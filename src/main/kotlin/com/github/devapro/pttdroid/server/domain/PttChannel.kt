@@ -48,7 +48,7 @@ class PttChannel(val id: Int) {
      * peers are told. Returns the new peer count.
      */
     suspend fun leave(sessionId: String): Int = mutex.withLock {
-        sessions.remove(sessionId)
+        if (sessions.remove(sessionId) == null) return@withLock sessions.size
         if (floorHolderId == sessionId) {
             floorHolderId = null
             broadcastFloorLocked()
@@ -58,6 +58,7 @@ class PttChannel(val id: Int) {
     }
 
     suspend fun requestFloor(sessionId: String): FloorRequestResult = mutex.withLock {
+        if (!sessions.containsKey(sessionId)) return@withLock FloorRequestResult.BUSY
         val holder = floorHolderId
         when (holder) {
             null -> {
@@ -115,6 +116,13 @@ class PttChannel(val id: Int) {
             if (peerId != sessionId) peer.offer(Frame.Binary(frame.fin, payload))
         }
         true
+    }
+
+    suspend fun revokeAll() = mutex.withLock {
+        val previous = sessions.values.toList()
+        sessions.clear()
+        floorHolderId = null
+        previous.forEach { it.revoke() }
     }
 
     suspend fun peerCount(): Int = mutex.withLock { sessions.size }

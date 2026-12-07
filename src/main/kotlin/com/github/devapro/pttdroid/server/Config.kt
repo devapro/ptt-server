@@ -20,6 +20,8 @@ data class ServerConfig(
     val accessToken: String,
     /** Read `X-Forwarded-*`. Only safe when something in front of us actually sets them. */
     val trustForwardedHeaders: Boolean,
+    val adminPassword: String = "",
+    val channelFile: String = "",
 ) {
     val channelRange: IntRange get() = 1..maxChannel
 
@@ -66,6 +68,8 @@ data class ServerConfig(
             maxSessionsPerChannel = env("PTT_MAX_SESSIONS_PER_CHANNEL").toIntOr(32, 1..10_000),
             accessToken = env("PTT_AUTH_TOKEN")?.trim().orEmpty(),
             trustForwardedHeaders = env("PTT_TRUST_FORWARDED_HEADERS").toBooleanOr(false),
+            adminPassword = env("PTT_ADMIN_PASSWORD").orEmpty(),
+            channelFile = env("PTT_CHANNEL_FILE") ?: "channels.json",
         )
 
         private fun String?.toIntOr(default: Int, allowed: IntRange): Int {

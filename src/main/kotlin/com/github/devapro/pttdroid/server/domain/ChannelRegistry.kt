@@ -15,10 +15,10 @@ class ChannelRegistry {
     private val mutex = Mutex()
     private val channels = LinkedHashMap<Int, PttChannel>()
 
-    suspend fun joinChannel(channelId: Int, session: PttSession): PttChannel {
-        val channel = mutex.withLock { channels.getOrPut(channelId) { PttChannel(channelId) } }
+    suspend fun joinChannel(channelId: Int, session: PttSession): PttChannel = mutex.withLock {
+        val channel = channels.getOrPut(channelId) { PttChannel(channelId) }
         channel.join(session)
-        return channel
+        channel
     }
 
     /**
@@ -26,28 +26,25 @@ class ChannelRegistry {
      * back and the channel is left exactly as it was — including being reaped again if this
      * call is what created it.
      */
-    suspend fun tryJoinChannel(channelId: Int, session: PttSession, capacity: Int): PttChannel? {
-        val channel = mutex.withLock { channels.getOrPut(channelId) { PttChannel(channelId) } }
-        if (channel.tryJoin(session, capacity) != null) return channel
-        mutex.withLock {
-            if (channels[channelId] === channel && channel.isEmpty()) channels.remove(channelId)
-        }
-        return null
+    suspend fun tryJoinChannel(channelId: Int, session: PttSession, capacity: Int): PttChannel? = mutex.withLock {
+        val channel = channels.getOrPut(channelId) { PttChannel(channelId) }
+        if (channel.tryJoin(session, capacity) != null) return@withLock channel
+        if (channel.isEmpty()) channels.remove(channelId)
+        null
     }
 
     /**
      * Removes [session] from [channelId] and discards the channel if it is now empty. The
      * emptiness check happens under the registry lock, so it cannot race a concurrent join.
      */
-    suspend fun leaveChannel(channelId: Int, sessionId: String) {
-        val channel = mutex.withLock { channels[channelId] } ?: return
+    suspend fun leaveChannel(channelId: Int, sessionId: String) = mutex.withLock {
+        val channel = channels[channelId] ?: return@withLock
         channel.leave(sessionId)
-        mutex.withLock {
-            if (channels[channelId] === channel && channel.isEmpty()) {
-                channels.remove(channelId)
-            }
-        }
+        if (channel.isEmpty()) channels.remove(channelId)
+        Unit
     }
+
+    suspend fun revokeChannel(channelId: Int) = mutex.withLock { channels[channelId]?.revokeAll() }
 
     suspend fun snapshot(): Map<Int, Int> = mutex.withLock { channels.toMap() }
         .mapValues { (_, channel) -> channel.peerCount() }
